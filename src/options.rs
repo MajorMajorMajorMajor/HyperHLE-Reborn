@@ -502,6 +502,8 @@ pub struct Options {
     pub trace_gl_errors: bool,
     /// Experimental diagnostic: expand packed RGBA5551 uploads to RGBA8.
     pub cops_diag_rgba8: bool,
+    /// Experimental: bypass scissor testing only for the game's legacy 2D quads.
+    pub cops_diag_no_scissor: bool,
     /// Log every GLES call made by the guest (via the LoggingGLES wrapper).
     /// Much noisier than `trace_gl_errors`. Diagnostic only.
     pub verbose_gles: bool,
@@ -665,6 +667,7 @@ impl Default for Options {
             ignore_main_runloop_stop: false,
             trace_gl_errors: false,
             cops_diag_rgba8: false,
+            cops_diag_no_scissor: false,
             verbose_gles: false,
             gles_native: false,
             // On Android the host GLES driver is essentially always
@@ -1040,6 +1043,10 @@ impl Options {
             self.trace_gl_errors = true;
         } else if arg == "--cops-diag-rgba8" {
             self.cops_diag_rgba8 = true;
+        } else if arg == "--cops-diag-no-scissor" {
+            self.cops_diag_no_scissor = true;
+        } else if arg == "--no-cops-diag-no-scissor" {
+            self.cops_diag_no_scissor = false;
         } else if arg == "--no-cops-diag-rgba8" {
             self.cops_diag_rgba8 = false;
         } else if arg == "--no-trace-gl-errors" {

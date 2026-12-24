@@ -169,6 +169,35 @@ fn dump_legacy_5551(
     }
 }
 
+// Scope the experiment to the exact legacy 2D array layout seen in the
+// Cops & Robbers trace. Restore scissor enable immediately after the draw.
+fn legacy_short_quad(shadow: &GLShadowState, mode: GLenum, count: GLsizei) -> bool {
+    let v = shadow.vertex_array_state.fixed(FixedArray::Vertex);
+    let Some(uv) = shadow.vertex_array_state.tex_coord(shadow.client_active_texture) else {
+        return false;
+    };
+    mode == gles11::TRIANGLE_STRIP && count == 4 && v.enabled && uv.enabled
+        && v.pointer.set && uv.pointer.set && v.pointer.size == 2 && uv.pointer.size == 2
+        && v.pointer.type_ == gles11::SHORT && uv.pointer.type_ == gles11::SHORT
+}
+
+unsafe fn bypass_legacy_quad_scissor(
+    gles: &mut dyn GLES, shadow: &GLShadowState, mode: GLenum, count: GLsizei, enabled: bool,
+) -> bool {
+    if !enabled || !gles.is_native_es1() || !legacy_short_quad(shadow, mode, count)
+        || gles.IsEnabled(gles11::SCISSOR_TEST) == 0
+    {
+        return false;
+    }
+    let mut box_ = [0i32; 4];
+    gles.GetIntegerv(gles11::SCISSOR_BOX, box_.as_mut_ptr());
+    let texture = current_bound_texture(gles, gles11::TEXTURE_2D);
+    legacy_2d_trace!(true, "scissor bypass group={} tex={:?} rect={:?}",
+        shadow.resource_group_token, texture, box_);
+    gles.Disable(gles11::SCISSOR_TEST);
+    true
+}
+
 unsafe fn trace_legacy_2d_draw(
     gles: &mut dyn GLES, shadow: &GLShadowState, mode: GLenum, count: GLsizei,
 ) {
@@ -177,22 +206,23 @@ unsafe fn trace_legacy_2d_draw(
     }
     let texture = current_bound_texture(gles, gles11::TEXTURE_2D);
     if mode == gles11::TRIANGLE_STRIP && count == 4 {
-        static SEEN_QUADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, Option<GLuint>)>>> =
+        static SEEN_QUADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, Option<GLuint>, GLboolean, [GLint; 4])>>> =
             std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
         let mut seen = SEEN_QUADS.lock().unwrap();
-        if seen.len() < 96 && seen.insert((shadow.resource_group_token, texture)) {
+        let scissor_enabled = gles.IsEnabled(gles11::SCISSOR_TEST);
+        let mut scissor = [0; 4];
+        gles.GetIntegerv(gles11::SCISSOR_BOX, scissor.as_mut_ptr());
+        if seen.len() < 192 && seen.insert((shadow.resource_group_token, texture, scissor_enabled, scissor)) {
             let mut mv = [0.0f32; 16];
             let mut projection = [0.0f32; 16];
             let mut tm = [0.0f32; 16];
             let mut viewport = [0; 4];
-            let mut scissor = [0; 4];
             gles.GetFloatv(gles11::MODELVIEW_MATRIX, mv.as_mut_ptr());
             gles.GetFloatv(gles11::PROJECTION_MATRIX, projection.as_mut_ptr());
             gles.GetFloatv(gles11::TEXTURE_MATRIX, tm.as_mut_ptr());
             gles.GetIntegerv(gles11::VIEWPORT, viewport.as_mut_ptr());
-            gles.GetIntegerv(gles11::SCISSOR_BOX, scissor.as_mut_ptr());
-            log!("GLES-2D-QUAD group={} tex={:?} viewport={:?} scissor={:?} vertex={:?} uv={:?} mv={:?} projection={:?} texture_matrix={:?}",
-                shadow.resource_group_token, texture, viewport, scissor,
+            log!("GLES-2D-QUAD group={} tex={:?} viewport={:?} scissor_enabled={} scissor={:?} vertex={:?} uv={:?} mv={:?} projection={:?} texture_matrix={:?}",
+                shadow.resource_group_token, texture, viewport, scissor_enabled, scissor,
                 shadow.vertex_array_state.fixed(FixedArray::Vertex),
                 shadow.vertex_array_state.tex_coord(shadow.client_active_texture),
                 mv, projection, tm);
@@ -1045,6 +1075,7 @@ fn glShadeModel(env: &mut Environment, mode: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.ShadeModel(mode) })
 }
 fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: GLsizei) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "guest glScissor({}, {}, {}, {})", x, y, width, height);
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
@@ -2740,6 +2771,7 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         warn_invalid_draw_mode("glDrawArrays", mode);
         return;
     }
+    let bypass_scissor = env.options.cops_diag_no_scissor;
     let trace_2d = env.options.trace_gl_errors;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         // DIAG (TOUCHHLE_TRACE_DRAW=1): dump the vertex-attribute + texture
@@ -2874,7 +2906,11 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         if trace_2d {
             trace_legacy_2d_draw(gles, shadow, mode, count);
         }
+        let restore_scissor = bypass_legacy_quad_scissor(gles, shadow, mode, count, bypass_scissor);
         gles.DrawArrays(mode, first, count);
+        if restore_scissor {
+            gles.Enable(gles11::SCISSOR_TEST);
+        }
         restore_fog_state_values(gles, fog_state_backup);
         native_arrays.restore(gles);
         for index in disabled_arrays {
@@ -3263,6 +3299,7 @@ fn glDrawElements(
         warn_invalid_draw_mode("glDrawElements", mode);
         return;
     }
+    let bypass_scissor = env.options.cops_diag_no_scissor;
     let trace_2d = env.options.trace_gl_errors;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         if count > 0 && indices.is_null() && !buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER) {
@@ -3301,7 +3338,11 @@ fn glDrawElements(
         if trace_2d {
             trace_legacy_2d_draw(gles, shadow, mode, count);
         }
+        let restore_scissor = bypass_legacy_quad_scissor(gles, shadow, mode, count, bypass_scissor);
         gles.DrawElements(mode, count, type_, indices);
+        if restore_scissor {
+            gles.Enable(gles11::SCISSOR_TEST);
+        }
         if count > 3 && trace_debug_draw_enabled() {
             static FB_DUMPED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
