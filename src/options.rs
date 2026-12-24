@@ -508,6 +508,8 @@ pub struct Options {
     pub cops_diag_float_quads: bool,
     /// Diagnostic: draw the same 2D geometry as solid magenta without sampling textures.
     pub cops_diag_solid_quads: bool,
+    /// Experimental: advertise a legacy texture size limit to Cops & Robbers.
+    pub cops_diag_legacy_texture_limit: bool,
     /// Log every GLES call made by the guest (via the LoggingGLES wrapper).
     /// Much noisier than `trace_gl_errors`. Diagnostic only.
     pub verbose_gles: bool,
@@ -674,6 +676,7 @@ impl Default for Options {
             cops_diag_no_scissor: false,
             cops_diag_float_quads: false,
             cops_diag_solid_quads: false,
+            cops_diag_legacy_texture_limit: false,
             verbose_gles: false,
             gles_native: false,
             // On Android the host GLES driver is essentially always
@@ -1055,6 +1058,8 @@ impl Options {
             self.cops_diag_float_quads = true;
         } else if arg == "--cops-diag-solid-quads" {
             self.cops_diag_solid_quads = true;
+        } else if arg == "--cops-diag-legacy-texture-limit" {
+            self.cops_diag_legacy_texture_limit = true;
         } else if arg == "--no-cops-diag-no-scissor" {
             self.cops_diag_no_scissor = false;
         } else if arg == "--no-cops-diag-rgba8" {

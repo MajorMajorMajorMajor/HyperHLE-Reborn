@@ -910,6 +910,27 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
             });
         }
     }
+    // The ARMv6 Cops & Robbers 1.5 renderer reads its texture tile
+    // dimensions as signed 16-bit values. Its initialization queries
+    // GL_MAX_TEXTURE_SIZE; modern limits can overflow those fields.
+    // Advertise a conservative, power-of-two legacy limit only for this
+    // game and only when requested. Never increase a driver's real limit.
+    if pname == gles11::MAX_TEXTURE_SIZE
+        && env.bundle.bundle_identifier() == "com.glu.thief3d"
+        && (env.options.trace_gl_errors || env.options.cops_diag_legacy_texture_limit)
+    {
+        let reported: GLint = env.mem.read(params);
+        let guest_limit = if env.options.cops_diag_legacy_texture_limit {
+            reported.min(1024)
+        } else {
+            reported
+        };
+        if guest_limit != reported {
+            env.mem.write(params, guest_limit);
+        }
+        legacy_2d_trace!(true, "GLES-2D-LIMIT GL_MAX_TEXTURE_SIZE host={} guest={} caller={:#x}",
+            reported, guest_limit, env.cpu.regs()[crate::cpu::Cpu::LR]);
+    }
 }
 fn glGetFixedv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfixed>) {
     if params.is_null() {
