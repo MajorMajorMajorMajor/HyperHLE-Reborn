@@ -2838,7 +2838,64 @@ fn warn_invalid_draw_mode(what: &str, mode: GLenum) {
     }
 }
 
+// Cops & Robbers 1.5, ARMv6: inspect the original sprite renderer's
+// stack locals at its glDrawArrays call. No guest memory is modified.
+// Verify the call site before interpreting the reverse-engineered layout.
+fn trace_cops_guest_sprite(env: &Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    if !env.options.trace_gl_errors || env.bundle.bundle_identifier() != "com.glu.thief3d"
+        || mode != gles11::TRIANGLE_STRIP || first != 0 || count != 4
+    {
+        return;
+    }
+    let regs = env.cpu.regs();
+    let lr = regs[crate::cpu::Cpu::LR];
+    let sp = regs[crate::cpu::Cpu::SP];
+    legacy_2d_trace!(true, "GLES-2D-GUEST quad caller LR={:#x}", lr);
+    if lr & !1 != 0x36050 || sp < 4096 || sp.checked_add(0x138).is_none() {
+        return;
+    }
+    let Some(code) = env.mem.get_bytes_fallible(Ptr::from_bits(0x3604c), 4) else {
+        return;
+    };
+    if code != &[0x81, 0xf0, 0x52, 0xed] {
+        log_once!("GLES-2D-GUEST unexpected sprite call instruction; skipping stack decode");
+        return;
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 64 { return; }
+    let Some(stack) = env.mem.get_bytes_fallible(Ptr::from_bits(sp), 0x138) else {
+        return;
+    };
+    if stack.len() != 0x138 { return; }
+    let word = |offset: usize| u32::from_le_bytes(stack[offset..offset+4].try_into().unwrap());
+    let signed = |offset: usize| word(offset) as i32;
+    let half = |offset: usize| word(offset) as u16 as i16;
+    let ptr = |offset: usize| word(offset);
+    let rect_ptr = ptr(0x44);
+    let source_rect = if rect_ptr >= 4096 {
+        env.mem.get_bytes_fallible(Ptr::from_bits(rect_ptr), 8)
+            .filter(|b| b.len() == 8)
+            .map(|b| [i16::from_le_bytes([b[0],b[1]]), i16::from_le_bytes([b[2],b[3]]),
+                       i16::from_le_bytes([b[4],b[5]]), i16::from_le_bytes([b[6],b[7]])])
+    } else { None };
+    log!("GLES-2D-GUEST #{} sp={:#x} rect_ptr={:#x} source_rect={:?} surface={:#x} renderer={:#x} xy_ptr={:#x} uv_ptr={:#x}",
+        n, sp, rect_ptr, source_rect, ptr(0x48), ptr(0x4c), ptr(0x80), ptr(0x84));
+    log!("GLES-2D-GUEST #{} surface_dims={:?} tile_dims={:?} origin={:?} clip_offsets={:?} src_region={:?} width={} height={} scale_inputs={:?} flags={:?}",
+        n, [half(0x58),half(0x5c)], [half(0xbc),half(0xa8)],
+        [half(0x8c),half(0x90)], [half(0xac),half(0xb0)],
+        [half(0xc0),half(0xc4),half(0xc8),half(0xcc)],
+        signed(0x30),half(0xcc),[signed(0x2c),signed(0x104)],
+        [word(0x60),word(0xf4),word(0x94),word(0x98)]);
+    log!("GLES-2D-GUEST #{} computed_xy={:?}",
+        n,[signed(0x10c),signed(0x12c),signed(0x128),signed(0x124),
+           signed(0x120),signed(0x11c),signed(0x118),signed(0x110)]);
+    log!("GLES-2D-GUEST #{} raw_stack_words={:x?}",
+        n, stack.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>());
+}
+
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    trace_cops_guest_sprite(env, mode, first, count);
     {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         static SEEN: AtomicBool = AtomicBool::new(false);
