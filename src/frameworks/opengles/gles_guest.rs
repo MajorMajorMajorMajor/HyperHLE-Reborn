@@ -181,6 +181,105 @@ fn legacy_short_quad(shadow: &GLShadowState, mode: GLenum, count: GLsizei) -> bo
         && v.pointer.type_ == gles11::SHORT && uv.pointer.type_ == gles11::SHORT
 }
 
+// Read exactly the four pairs used by the known 2D client-memory draw.
+// Do not touch guest VBOs, other layouts, or indexed draws.
+fn legacy_short_pairs(mem: &Mem, p: &ArrayPointer) -> Option<[f32; 8]> {
+    if p.buffer != 0 || p.pointer < 4096 || p.stride != 8 || p.size != 2
+        || p.type_ != gles11::SHORT || p.pointer.checked_add(28).is_none()
+    {
+        return None;
+    }
+    let ptr: ConstPtr<u8> = Ptr::from_bits(p.pointer);
+    let bytes = mem.bytes_at(ptr, 28);
+    if bytes.len() != 28 {
+        return None;
+    }
+    let mut out = [0.0; 8];
+    for i in 0..4 {
+        for j in 0..2 {
+            let offset = i * 8 + j * 2;
+            out[i * 2 + j] = i16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as f32;
+        }
+    }
+    Some(out)
+}
+
+// Returns true if this helper performed the draw. Temporary host arrays
+// remain alive until DrawArrays returns, then original pointers are restored.
+unsafe fn legacy_quad_experiment(
+    gles: &mut dyn GLES, mem: &Mem, shadow: &GLShadowState,
+    mode: GLenum, first: GLint, count: GLsizei, trace: bool, float: bool, solid: bool,
+) -> bool {
+    if !(trace || float || solid) || !gles.is_native_es1() || first != 0
+        || !legacy_short_quad(shadow, mode, count) || shadow.array_buffer != 0
+        || gles.IsEnabled(gles11::TEXTURE_2D) == 0
+    {
+        return false;
+    }
+    let v = &shadow.vertex_array_state.fixed(FixedArray::Vertex).pointer;
+    let Some(uv_state) = shadow.vertex_array_state.tex_coord(shadow.client_active_texture) else {
+        return false;
+    };
+    let uv = &uv_state.pointer;
+    let (Some(vertices), Some(coords)) = (legacy_short_pairs(mem, v), legacy_short_pairs(mem, uv)) else {
+        return false;
+    };
+    if trace {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 64 {
+            let mut framebuffer = 0;
+            let mut min_filter = 0;
+            let mut mag_filter = 0;
+            let mut mask = [0; 4];
+            gles.GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut framebuffer);
+            gles.GetTexParameteriv(gles11::TEXTURE_2D, gles11::TEXTURE_MIN_FILTER, &mut min_filter);
+            gles.GetTexParameteriv(gles11::TEXTURE_2D, gles11::TEXTURE_MAG_FILTER, &mut mag_filter);
+            gles.GetBooleanv(gles11::COLOR_WRITEMASK, mask.as_mut_ptr());
+            log!("GLES-2D-VERTICES #{} tex={:?} fbo={} xy={:?} uv={:?} min={:#x} mag={:#x} mask={:?} depth={} cull={} lighting={}",
+                n, current_bound_texture(gles, gles11::TEXTURE_2D), framebuffer,
+                vertices, coords, min_filter, mag_filter, mask,
+                gles.IsEnabled(gles11::DEPTH_TEST), gles.IsEnabled(gles11::CULL_FACE),
+                gles.IsEnabled(gles11::LIGHTING));
+        }
+    }
+    if !float && !solid {
+        return false;
+    }
+    if float {
+        gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr().cast());
+        gles.TexCoordPointer(2, gles11::FLOAT, 0, coords.as_ptr().cast());
+        legacy_2d_trace!(true, "float quad experiment active");
+    }
+    let mut saved_color = [1.0f32; 4];
+    let mut alpha_on = false;
+    let mut color_array_on = false;
+    if solid {
+        alpha_on = gles.IsEnabled(gles11::ALPHA_TEST) != 0;
+        color_array_on = gles.IsEnabled(gles11::COLOR_ARRAY) != 0;
+        gles.GetFloatv(gles11::CURRENT_COLOR, saved_color.as_mut_ptr());
+        gles.Disable(gles11::TEXTURE_2D);
+        if alpha_on { gles.Disable(gles11::ALPHA_TEST); }
+        if color_array_on { gles.DisableClientState(gles11::COLOR_ARRAY); }
+        gles.Color4f(1.0, 0.0, 1.0, 1.0);
+        legacy_2d_trace!(true, "solid magenta quad experiment active");
+    }
+    gles.DrawArrays(mode, first, count);
+    if solid {
+        gles.Color4f(saved_color[0], saved_color[1], saved_color[2], saved_color[3]);
+        if color_array_on { gles.EnableClientState(gles11::COLOR_ARRAY); }
+        if alpha_on { gles.Enable(gles11::ALPHA_TEST); }
+        gles.Enable(gles11::TEXTURE_2D);
+    }
+    if float {
+        let vp: ConstPtr<u8> = Ptr::from_bits(v.pointer);
+        let tp: ConstPtr<u8> = Ptr::from_bits(uv.pointer);
+        gles.VertexPointer(v.size, v.type_, v.stride, mem.ptr_at(vp, 28).cast());
+        gles.TexCoordPointer(uv.size, uv.type_, uv.stride, mem.ptr_at(tp, 28).cast());
+    }
+    true
+}
+
 unsafe fn bypass_legacy_quad_scissor(
     gles: &mut dyn GLES, shadow: &GLShadowState, mode: GLenum, count: GLsizei, enabled: bool,
 ) -> bool {
@@ -2771,6 +2870,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         warn_invalid_draw_mode("glDrawArrays", mode);
         return;
     }
+    let float_quads = env.options.cops_diag_float_quads;
+    let solid_quads = env.options.cops_diag_solid_quads;
     let bypass_scissor = env.options.cops_diag_no_scissor;
     let trace_2d = env.options.trace_gl_errors;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
@@ -2907,7 +3008,9 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             trace_legacy_2d_draw(gles, shadow, mode, count);
         }
         let restore_scissor = bypass_legacy_quad_scissor(gles, shadow, mode, count, bypass_scissor);
-        gles.DrawArrays(mode, first, count);
+        if !legacy_quad_experiment(gles, mem, shadow, mode, first, count, trace_2d, float_quads, solid_quads) {
+            gles.DrawArrays(mode, first, count);
+        }
         if restore_scissor {
             gles.Enable(gles11::SCISSOR_TEST);
         }
