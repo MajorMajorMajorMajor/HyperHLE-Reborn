@@ -500,6 +500,8 @@ pub struct Options {
     /// `glGetError()` clears the error queue, so guest `glGetError()` calls
     /// will see 0 instead of the real error. Diagnostic only.
     pub trace_gl_errors: bool,
+    /// Experimental diagnostic: expand packed RGBA5551 uploads to RGBA8.
+    pub cops_diag_rgba8: bool,
     /// Log every GLES call made by the guest (via the LoggingGLES wrapper).
     /// Much noisier than `trace_gl_errors`. Diagnostic only.
     pub verbose_gles: bool,
@@ -662,6 +664,7 @@ impl Default for Options {
             ignore_gl_errors: false,
             ignore_main_runloop_stop: false,
             trace_gl_errors: false,
+            cops_diag_rgba8: false,
             verbose_gles: false,
             gles_native: false,
             // On Android the host GLES driver is essentially always
@@ -1035,6 +1038,10 @@ impl Options {
             self.ignore_main_runloop_stop = false;
         } else if arg == "--trace-gl-errors" {
             self.trace_gl_errors = true;
+        } else if arg == "--cops-diag-rgba8" {
+            self.cops_diag_rgba8 = true;
+        } else if arg == "--no-cops-diag-rgba8" {
+            self.cops_diag_rgba8 = false;
         } else if arg == "--no-trace-gl-errors" {
             self.trace_gl_errors = false;
         } else if arg == "--verbose-gles" {

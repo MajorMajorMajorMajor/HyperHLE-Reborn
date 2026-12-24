@@ -114,6 +114,29 @@ macro_rules! legacy_2d_trace {
 
 // Export original guest RGBA5551 uploads as PNGs, retaining the alpha bit.
 // Limit the count and dimensions so tracing cannot fill the device's storage.
+fn expand_legacy_5551(bytes: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(bytes.len() * 2);
+    for px in bytes.chunks_exact(2) {
+        let value = u16::from_le_bytes([px[0], px[1]]);
+        let expand = |c: u16| ((c << 3) | (c >> 2)) as u8;
+        rgba.extend_from_slice(&[
+            expand((value >> 11) & 31),
+            expand((value >> 6) & 31),
+            expand((value >> 1) & 31),
+            if value & 1 == 1 { 255 } else { 0 },
+        ]);
+    }
+    rgba
+}
+
+#[test]
+fn legacy_5551_expansion_preserves_color_and_alpha() {
+    assert_eq!(
+        expand_legacy_5551(&[0x01, 0xf8, 0xc1, 0x07, 0x3e, 0x00, 0xff, 0xff]),
+        vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 255, 255]
+    );
+}
+
 fn dump_legacy_5551(
     bytes: &[u8], width: GLsizei, height: GLsizei, texture: Option<GLuint>, group: usize,
 ) {
@@ -123,20 +146,8 @@ fn dump_legacy_5551(
     if n >= 64 {
         return;
     }
-    let mut rgba = Vec::with_capacity(bytes.len() * 2);
-    let mut opaque = 0usize;
-    for px in bytes.chunks_exact(2) {
-        let value = u16::from_le_bytes([px[0], px[1]]);
-        let expand = |c: u16| ((c << 3) | (c >> 2)) as u8;
-        let alpha = if value & 1 == 1 { 255 } else { 0 };
-        opaque += usize::from(alpha != 0);
-        rgba.extend_from_slice(&[
-            expand((value >> 11) & 31),
-            expand((value >> 6) & 31),
-            expand((value >> 1) & 31),
-            alpha,
-        ]);
-    }
+    let rgba = expand_legacy_5551(bytes);
+    let opaque = rgba.chunks_exact(4).filter(|px| px[3] != 0).count();
     let dir = crate::paths::user_data_base_path().join("CopsDiag_textures");
     let file = dir.join(format!(
         "{n:02}_group{group}_tex{}_{}x{}.png", texture.unwrap_or(0), width, height
@@ -165,6 +176,28 @@ unsafe fn trace_legacy_2d_draw(
         return;
     }
     let texture = current_bound_texture(gles, gles11::TEXTURE_2D);
+    if mode == gles11::TRIANGLE_STRIP && count == 4 {
+        static SEEN_QUADS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, Option<GLuint>)>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut seen = SEEN_QUADS.lock().unwrap();
+        if seen.len() < 96 && seen.insert((shadow.resource_group_token, texture)) {
+            let mut mv = [0.0f32; 16];
+            let mut projection = [0.0f32; 16];
+            let mut tm = [0.0f32; 16];
+            let mut viewport = [0; 4];
+            let mut scissor = [0; 4];
+            gles.GetFloatv(gles11::MODELVIEW_MATRIX, mv.as_mut_ptr());
+            gles.GetFloatv(gles11::PROJECTION_MATRIX, projection.as_mut_ptr());
+            gles.GetFloatv(gles11::TEXTURE_MATRIX, tm.as_mut_ptr());
+            gles.GetIntegerv(gles11::VIEWPORT, viewport.as_mut_ptr());
+            gles.GetIntegerv(gles11::SCISSOR_BOX, scissor.as_mut_ptr());
+            log!("GLES-2D-QUAD group={} tex={:?} viewport={:?} scissor={:?} vertex={:?} uv={:?} mv={:?} projection={:?} texture_matrix={:?}",
+                shadow.resource_group_token, texture, viewport, scissor,
+                shadow.vertex_array_state.fixed(FixedArray::Vertex),
+                shadow.vertex_array_state.tex_coord(shadow.client_active_texture),
+                mv, projection, tm);
+        }
+    }
     let mut color = [0.0f32; 4];
     gles.GetFloatv(gles11::CURRENT_COLOR, color.as_mut_ptr());
     let mut alpha_ref = 0.0f32;
@@ -4126,6 +4159,7 @@ fn glTexImage2D(
     }
     let guest_pixels = pixels;
     let trace_2d = env.options.trace_gl_errors;
+    let expand_5551 = env.options.cops_diag_rgba8;
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         let bound_texture = current_bound_texture(gles, target);
@@ -4150,17 +4184,31 @@ fn glTexImage2D(
             let bytes = mem.bytes_at(guest_pixels.cast::<u8>(), (width * height * 2) as u32);
             dump_legacy_5551(bytes, width, height, bound_texture, shadow.resource_group_token);
         }
-        gles.TexImage2D(
-            target,
-            level,
-            internalformat,
-            width,
-            height,
-            border,
-            format,
-            type_,
-            pixels,
-        );
+        // This is an opt-in experiment, not a default compatibility change.
+        // Even-width rows have no extra 4-byte padding for packed RGBA5551.
+        let converted = expand_5551 && gles.is_native_es1()
+            && target == gles11::TEXTURE_2D && internalformat == gles11::RGBA as GLint
+            && format == gles11::RGBA && type_ == gles11::UNSIGNED_SHORT_5_5_5_1
+            && !guest_pixels.is_null() && width > 0 && width % 2 == 0 && height > 0
+            && i64::from(width) * i64::from(height) <= 1_048_576;
+        if converted {
+            let rgba = expand_legacy_5551(mem.bytes_at(
+                guest_pixels.cast::<u8>(), (width * height * 2) as u32
+            ));
+            gles.TexImage2D(
+                target, level, internalformat, width, height, border,
+                format, gles11::UNSIGNED_BYTE, rgba.as_ptr().cast(),
+            );
+            legacy_2d_trace!(
+                true, "RGBA8 experiment group={} texture={:?} level={} size={}x{}",
+                shadow.resource_group_token, bound_texture, level, width, height
+            );
+        } else {
+            gles.TexImage2D(
+                target, level, internalformat, width, height, border,
+                format, type_, pixels,
+            );
+        }
         if let Some(texture) = bound_texture {
             shadow.forget_pvrtc_texture_level(target, texture, level);
             crate::gles::perf_overlay::record_gl_image_allocation(
