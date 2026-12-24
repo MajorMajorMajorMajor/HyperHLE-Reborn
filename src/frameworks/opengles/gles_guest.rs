@@ -95,6 +95,23 @@ fn trace_potatogold_render() -> bool {
     crate::env_flag_cached!("TOUCHHLE_TRACE_POTATOGOLD_RENDER")
 }
 
+// Opt-in, bounded diagnostics for legacy 2D rendering failures.
+// Keep distinct calls rather than logging every frame. Separate limits per
+// call site prevent a busy render loop from hiding later texture uploads.
+macro_rules! legacy_2d_trace {
+    ($enabled:expr, $($arg:tt)+) => {{
+        if $enabled {
+            static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let message = format!($($arg)+);
+            let mut seen = SEEN.lock().unwrap();
+            if seen.len() < 256 && seen.insert(message.clone()) {
+                log!("GLES-2D-DIAG {}", message);
+            }
+        }
+    }};
+}
+
 const TEXTURE_CUBE_MAP: GLenum = 0x8513;
 const TEXTURE_BINDING_CUBE_MAP: GLenum = 0x8514;
 const TEXTURE_CUBE_MAP_POSITIVE_X: GLenum = 0x8515;
@@ -499,6 +516,7 @@ fn glGetError(env: &mut Environment) -> GLenum {
     })
 }
 fn glEnable(env: &mut Environment, cap: GLenum) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glEnable cap={:#x}", cap);
     if cap == gles11::FOG {
         with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
             shadow.fog_enabled = true;
@@ -512,6 +530,7 @@ fn glIsEnabled(env: &mut Environment, cap: GLenum) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsEnabled(cap) })
 }
 fn glDisable(env: &mut Environment, cap: GLenum) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glDisable cap={:#x}", cap);
     if cap == gles11::FOG {
         with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
             shadow.fog_enabled = false;
@@ -840,12 +859,15 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
 }
 
 fn glAlphaFunc(env: &mut Environment, func: GLenum, ref_: GLclampf) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glAlphaFunc func={:#x} ref={}", func, ref_);
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.AlphaFunc(func, ref_) })
 }
 fn glAlphaFuncx(env: &mut Environment, func: GLenum, ref_: GLclampx) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glAlphaFuncx func={:#x} ref={}", func, ref_);
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.AlphaFuncx(func, ref_) })
 }
 fn glBlendFunc(env: &mut Environment, sfactor: GLenum, dfactor: GLenum) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glBlendFunc src={:#x} dst={:#x}", sfactor, dfactor);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.BlendFunc(sfactor, dfactor)
     })
@@ -4024,10 +4046,16 @@ fn glTexImage2D(
         }
     }
     let guest_pixels = pixels;
+    let trace_2d = env.options.trace_gl_errors;
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         let bound_texture = current_bound_texture(gles, target);
         let storage_size = texture_level_bytes(width, height, format, type_);
+        legacy_2d_trace!(
+            trace_2d,
+            "glTexImage2D tex={:?} target={:#x} level={} size={}x{} internal={:#x} format={:#x} type={:#x} null={}",
+            bound_texture, target, level, width, height, internalformat, format, type_, pixels.is_null()
+        );
         let pixels = if pixels.is_null() {
             std::ptr::null()
         } else {
@@ -4149,9 +4177,15 @@ fn glCompressedTexImage2D(
             target, level, internalformat, width, height, border, image_size, data.to_bits()
         );
     }
+    let trace_2d = env.options.trace_gl_errors;
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         let bound_texture = current_bound_texture(gles, target);
+        legacy_2d_trace!(
+            trace_2d,
+            "glCompressedTexImage2D tex={:?} target={:#x} level={} size={}x{} format={:#x} bytes={} null={}",
+            bound_texture, target, level, width, height, internalformat, image_size, data.is_null()
+        );
         if let Some(texture) = bound_texture {
             shadow.forget_pvrtc_texture_level(target, texture, level);
         }
@@ -4423,16 +4457,19 @@ fn glCopyTexSubImage2D(
     })
 }
 fn glTexEnvf(env: &mut Environment, target: GLenum, pname: GLenum, param: GLfloat) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glTexEnvf target={:#x} pname={:#x} param={}", target, pname, param);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.TexEnvf(target, pname, param)
     })
 }
 fn glTexEnvx(env: &mut Environment, target: GLenum, pname: GLenum, param: GLfixed) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glTexEnvx target={:#x} pname={:#x} param={:#x}", target, pname, param);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.TexEnvx(target, pname, param)
     })
 }
 fn glTexEnvi(env: &mut Environment, target: GLenum, pname: GLenum, param: GLint) {
+    legacy_2d_trace!(env.options.trace_gl_errors, "glTexEnvi target={:#x} pname={:#x} param={:#x}", target, pname, param);
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.TexEnvi(target, pname, param)
     })
@@ -4758,6 +4795,11 @@ fn glFramebufferTexture2DOES(
     texture: GLuint,
     level: i32,
 ) {
+    legacy_2d_trace!(
+        env.options.trace_gl_errors,
+        "glFramebufferTexture2DOES target={:#x} attachment={:#x} textarget={:#x} texture={} level={}",
+        target, attachment, textarget, texture, level
+    );
     if attachment == gles11::COLOR_ATTACHMENT0_OES {
         let thread = env.current_thread;
         env.framework_state
