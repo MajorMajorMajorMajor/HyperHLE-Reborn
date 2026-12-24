@@ -421,3 +421,8 @@ fi.twomenandadog.zombiecatchers: --ignore-main-runloop-stop --device-family=ipho
 
 # GoreBox's iOS port forwards syscall() from its embedded Android libraries.
 local.gorebox.ios6: --linux-arm-syscalls
+
+# Cops & Robbers 1.5 stores GL_MAX_TEXTURE_SIZE in signed 16-bit fields.
+# A host limit of 32768 overflows to -32768, corrupting the sprite geometry
+# and UVs. The tested 1024-pixel cap restores menus, text and other 2D assets.
+com.glu.thief3d: --max-texture-size=1024

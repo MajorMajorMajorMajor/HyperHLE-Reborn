@@ -658,6 +658,17 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
             });
         }
     }
+    // Some legacy engines store the advertised limit in signed 16-bit fields.
+    // Modern drivers can report 32768, which overflows those fields. Only cap
+    // the guest-visible query when configured, never raising the host limit.
+    if pname == gles11::MAX_TEXTURE_SIZE {
+        if let Some(limit) = env.options.max_texture_size {
+            let reported: GLint = env.mem.read(params);
+            if reported > limit {
+                env.mem.write(params, limit);
+            }
+        }
+    }
 }
 fn glGetFixedv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfixed>) {
     if params.is_null() {

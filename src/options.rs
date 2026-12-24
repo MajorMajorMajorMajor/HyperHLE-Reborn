@@ -532,6 +532,8 @@ pub struct Options {
     /// (`level > 0`) do not trigger the fix-up so games that actually use
     /// mipmaps are unaffected.
     pub fix_texture_min_filter: bool,
+    /// Optional upper bound on GL_MAX_TEXTURE_SIZE reported to the guest.
+    pub max_texture_size: Option<i32>,
     pub zero_stack_after_guest_to_host_call: Option<u32>,
     /// device (FMOD streaming bypass). Opt in with `--fix-music` or
     /// `TOUCHHLE_GD_MUSIC_BYPASS=1`; off by default so the bypass only
@@ -683,6 +685,7 @@ impl Default for Options {
             // historically lenient) we leave it off so we don't change
             // pixel output for the common case.
             fix_texture_min_filter: cfg!(target_os = "android"),
+            max_texture_size: None,
             zero_stack_after_guest_to_host_call: None,
             gd_music_bypass: std::env::var_os("TOUCHHLE_GD_MUSIC_BYPASS")
                 .map(|value| value != "0")
@@ -1054,6 +1057,18 @@ impl Options {
             // forced `GL_LINEAR` would visibly degrade quality.
             self.fix_texture_min_filter = false;
             std::env::set_var("TOUCHHLE_FIX_TEXTURE_MIN_FILTER", "0");
+        } else if let Some(value) = arg.strip_prefix("--max-texture-size=") {
+            self.max_texture_size = if value == "off" {
+                None
+            } else {
+                let limit: i32 = value.parse().map_err(|_| {
+                    "Invalid --max-texture-size= (expected a positive power of two, or off)".to_string()
+                })?;
+                if limit <= 0 || (limit as u32).count_ones() != 1 {
+                    return Err("Invalid --max-texture-size= (expected a positive power of two, or off)".to_string());
+                }
+                Some(limit)
+            };
         } else if let Some(value) = arg.strip_prefix("--zero-stack-after-guest-to-host-call=") {
             self.zero_stack_after_guest_to_host_call = Some(value.parse().map_err(|_| {
                 "Invalid value for --zero-stack-after-guest-to-host-call=".to_string()
@@ -1401,6 +1416,20 @@ mod option_parsing_tests {
         assert_eq!(options.performance_overlay_corner, PerformanceOverlayCorner::BottomLeft);
         assert!(options.parse_argument("--overlay-mode=invalid").is_err());
         assert!(options.parse_argument("--overlay-corner=invalid").is_err());
+    }
+
+    #[test]
+    fn max_texture_size_parses_limit_and_off() {
+        let mut options = Options::default();
+        assert_eq!(options.max_texture_size, None);
+        assert!(options.parse_argument("--max-texture-size=1024").unwrap());
+        assert_eq!(options.max_texture_size, Some(1024));
+        for invalid in ["0", "-1", "1000", "invalid", "2147483648"] {
+            assert!(options.parse_argument(&format!("--max-texture-size={invalid}")).is_err());
+            assert_eq!(options.max_texture_size, Some(1024));
+        }
+        assert!(options.parse_argument("--max-texture-size=off").unwrap());
+        assert_eq!(options.max_texture_size, None);
     }
 
     #[test]

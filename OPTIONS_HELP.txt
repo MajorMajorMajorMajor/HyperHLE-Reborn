@@ -757,6 +757,13 @@ Other options:
         665-class parts). On those devices the native OpenGL ES driver is
         used instead, and the "GLES Native" switch is disabled in the picker.
 
+    --max-texture-size=PIXELS
+    --max-texture-size=off
+        Cap the value returned to the guest by glGetIntegerv(GL_MAX_TEXTURE_SIZE)
+        to a positive power of two, without increasing the host limit or resizing
+        texture uploads. Off by default. The bundled options enable a 1024-pixel
+        cap for Cops & Robbers to avoid a signed 16-bit overflow.
+
     --fix-texture-min-filter
         Workaround for apps that rely on the default ES 1.1
         GL_TEXTURE_MIN_FILTER (GL_NEAREST_MIPMAP_LINEAR) being usable
