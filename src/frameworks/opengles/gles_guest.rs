@@ -112,6 +112,77 @@ macro_rules! legacy_2d_trace {
     }};
 }
 
+// Export original guest RGBA5551 uploads as PNGs, retaining the alpha bit.
+// Limit the count and dimensions so tracing cannot fill the device's storage.
+fn dump_legacy_5551(
+    bytes: &[u8], width: GLsizei, height: GLsizei, texture: Option<GLuint>, group: usize,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    if n >= 64 {
+        return;
+    }
+    let mut rgba = Vec::with_capacity(bytes.len() * 2);
+    let mut opaque = 0usize;
+    for px in bytes.chunks_exact(2) {
+        let value = u16::from_le_bytes([px[0], px[1]]);
+        let expand = |c: u16| ((c << 3) | (c >> 2)) as u8;
+        let alpha = if value & 1 == 1 { 255 } else { 0 };
+        opaque += usize::from(alpha != 0);
+        rgba.extend_from_slice(&[
+            expand((value >> 11) & 31),
+            expand((value >> 6) & 31),
+            expand((value >> 1) & 31),
+            alpha,
+        ]);
+    }
+    let dir = crate::paths::user_data_base_path().join("CopsDiag_textures");
+    let file = dir.join(format!(
+        "{n:02}_group{group}_tex{}_{}x{}.png", texture.unwrap_or(0), width, height
+    ));
+    let mut png: Vec<u8> = Vec::new();
+    let ok = crate::image::Image::default().write_png_image(
+        (&mut png as *mut Vec<u8>).cast(), width, height, &rgba, width * 4,
+    );
+    if ok == 0 {
+        log!("GLES-2D-DUMP PNG encoding failed");
+        return;
+    }
+    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &png)) {
+        Ok(()) => log!(
+            "GLES-2D-DUMP {} opaque_pixels={}/{}",
+            file.display(), opaque, bytes.len() / 2
+        ),
+        Err(e) => log!("GLES-2D-DUMP failed: {}", e),
+    }
+}
+
+unsafe fn trace_legacy_2d_draw(
+    gles: &mut dyn GLES, shadow: &GLShadowState, mode: GLenum, count: GLsizei,
+) {
+    if !gles.is_native_es1() || gles.IsEnabled(gles11::TEXTURE_2D) == 0 {
+        return;
+    }
+    let texture = current_bound_texture(gles, gles11::TEXTURE_2D);
+    let mut color = [0.0f32; 4];
+    gles.GetFloatv(gles11::CURRENT_COLOR, color.as_mut_ptr());
+    let mut alpha_ref = 0.0f32;
+    gles.GetFloatv(gles11::ALPHA_TEST_REF, &mut alpha_ref);
+    let mut alpha_func = 0;
+    gles.GetIntegerv(gles11::ALPHA_TEST_FUNC, &mut alpha_func);
+    let alpha = gles.IsEnabled(gles11::ALPHA_TEST);
+    let blend = gles.IsEnabled(gles11::BLEND);
+    let texcoord = gles.IsEnabled(gles11::TEXTURE_COORD_ARRAY);
+    let color_array = gles.IsEnabled(gles11::COLOR_ARRAY);
+    legacy_2d_trace!(
+        true,
+        "draw group={} texture={:?} mode={:#x} count={} alpha={} func={:#x} ref={:.3} blend={} texcoord={} color_array={} color={:?}",
+        shadow.resource_group_token, texture, mode, count, alpha, alpha_func,
+        alpha_ref, blend, texcoord, color_array, color
+    );
+}
+
 const TEXTURE_CUBE_MAP: GLenum = 0x8513;
 const TEXTURE_BINDING_CUBE_MAP: GLenum = 0x8514;
 const TEXTURE_CUBE_MAP_POSITIVE_X: GLenum = 0x8515;
@@ -2636,6 +2707,7 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         warn_invalid_draw_mode("glDrawArrays", mode);
         return;
     }
+    let trace_2d = env.options.trace_gl_errors;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         // DIAG (TOUCHHLE_TRACE_DRAW=1): dump the vertex-attribute + texture
         // state for the first several draws, to see whether the texcoord
@@ -2766,6 +2838,9 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         }
 
         crate::gles::perf_overlay::record_draw();
+        if trace_2d {
+            trace_legacy_2d_draw(gles, shadow, mode, count);
+        }
         gles.DrawArrays(mode, first, count);
         restore_fog_state_values(gles, fog_state_backup);
         native_arrays.restore(gles);
@@ -3155,6 +3230,7 @@ fn glDrawElements(
         warn_invalid_draw_mode("glDrawElements", mode);
         return;
     }
+    let trace_2d = env.options.trace_gl_errors;
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
         if count > 0 && indices.is_null() && !buffer_is_bound(gles, shadow, ELEMENT_ARRAY_BUFFER) {
             log_once!(
@@ -3189,6 +3265,9 @@ fn glDrawElements(
             translate_pointer_or_offset_to_host(gles, mem, shadow, indices, ELEMENT_ARRAY_BUFFER);
         trace_native_draw_state(gles, shadow);
         crate::gles::perf_overlay::record_draw();
+        if trace_2d {
+            trace_legacy_2d_draw(gles, shadow, mode, count);
+        }
         gles.DrawElements(mode, count, type_, indices);
         if count > 3 && trace_debug_draw_enabled() {
             static FB_DUMPED: std::sync::atomic::AtomicBool =
@@ -4063,6 +4142,14 @@ fn glTexImage2D(
             let size = image_size_estimate(pixel_count, format, type_);
             mem.ptr_at(pixels.cast::<u8>(), size).cast::<GLvoid>()
         };
+        if trace_2d
+            && level == 0 && format == gles11::RGBA && type_ == gles11::UNSIGNED_SHORT_5_5_5_1
+            && !guest_pixels.is_null() && width > 0 && height > 0
+            && i64::from(width) * i64::from(height) <= 1_048_576
+        {
+            let bytes = mem.bytes_at(guest_pixels.cast::<u8>(), (width * height * 2) as u32);
+            dump_legacy_5551(bytes, width, height, bound_texture, shadow.resource_group_token);
+        }
         gles.TexImage2D(
             target,
             level,
